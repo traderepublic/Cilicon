@@ -66,6 +66,7 @@ final class VMManager: NSObject, ObservableObject {
             }
             try await setupAndRunVirtualMachine()
         } catch {
+            SSHLogger.shared.log(string: "Preparing the VM failed: \(error), retrying in \(config.retryDelay) s\n")
             vmState = .failed(error.localizedDescription)
             try await Task.sleep(for: .seconds(config.retryDelay))
             try await setupAndRunVM()
@@ -113,13 +114,28 @@ final class VMManager: NSObject, ObservableObject {
         virtualMachine.delegate = self
         activeVirtualMachine = virtualMachine
 
+        do {
+            try await run(virtualMachine)
+        } catch {
+            await recycleAfterFailure(of: virtualMachine, error: error)
+            return
+        }
+
+        Task { @MainActor in
+            await stopAndRecycle(virtualMachine)
+        }
+    }
+
+    private func run(_ virtualMachine: VZVirtualMachine) async throws {
         SSHLogger.shared.log(string: "---------- Starting Up ----------\n")
         try await virtualMachine.start()
         vmState = .running(virtualMachine)
         self.ip = try await fetchIP(macAddress: clonedBundle.configuration.macAddress.string)
+        try ensureActive(virtualMachine)
 
         // Wait for VM to fully boot and can execute SSH commands before proceeding
         let client = try await createAndConnectSSHClient(ip: ip)
+        try ensureActive(virtualMachine)
 
         if let preRun = config.preRun {
             let streamOutput = try await client.executeCommandStream(preRun, inShell: true)
@@ -132,6 +148,8 @@ final class VMManager: NSObject, ObservableObject {
                 }
             }
         }
+
+        try ensureActive(virtualMachine)
 
         // Start liveness probe after preRun completes
         if let livenessProbe = config.provisioner.livenessProbe {
@@ -158,10 +176,29 @@ final class VMManager: NSObject, ObservableObject {
             }
         }
         try await client.close()
+    }
 
-        Task { @MainActor in
-            await stopAndRecycle(virtualMachine)
+    /// Throws if another path recycled the run while it waited, e.g. because the VM stopped during boot.
+    ///
+    /// The next run's VM is cloned from the same bundle, so it gets the same MAC address and IP: without this check,
+    /// a recycled run that is still waiting for SSH would connect to the next run's VM and provision it a second time.
+    private func ensureActive(_ virtualMachine: VZVirtualMachine) throws {
+        guard virtualMachine === activeVirtualMachine else { throw VMManagerError.runRecycled }
+    }
+
+    /// Recycles the VM of a run that failed after the VM was created, e.g. on an SSH timeout, which leaves the VM running.
+    ///
+    /// If another path already recycled the run, only logs the error: a stopped VM breaks the run's SSH connection, so
+    /// recycling first is a common cause of the error.
+    private func recycleAfterFailure(of virtualMachine: VZVirtualMachine, error: Error) async {
+        guard virtualMachine === activeVirtualMachine else {
+            SSHLogger.shared.log(string: "Recycled run ended with: \(error)\n")
+            return
         }
+        SSHLogger.shared.log(string: "Run failed: \(error), restarting the VM in \(config.retryDelay) s\n")
+        vmState = .failed(error.localizedDescription)
+        try? await Task.sleep(for: .seconds(config.retryDelay))
+        await stopAndRecycle(virtualMachine)
     }
 
     /// Stops `virtualMachine` and hands over to `handleStop`, unless the run was already claimed.
@@ -285,7 +322,23 @@ final class VMManager: NSObject, ObservableObject {
         }
         vmState = .provisioning
         Task {
-            try await setupAndRunVirtualMachine()
+            await runNextVirtualMachine()
+        }
+    }
+
+    /// Runs the next VM, retrying after `retryDelay` while preparing it fails, e.g. on a failed clone.
+    ///
+    /// Errors after the VM was created don't reach this: `recycleAfterFailure` handles them.
+    private func runNextVirtualMachine() async {
+        while true {
+            do {
+                try await setupAndRunVirtualMachine()
+                return
+            } catch {
+                SSHLogger.shared.log(string: "Preparing the VM failed: \(error), retrying in \(config.retryDelay) s\n")
+                vmState = .failed(error.localizedDescription)
+                try? await Task.sleep(for: .seconds(config.retryDelay))
+            }
         }
     }
 
@@ -388,6 +441,7 @@ final class VMManager: NSObject, ObservableObject {
 private extension VMManager {
     /// Starts a liveness probe that periodically checks VM health and restarts on failure
     private func startLivenessProbe(livenessProbe: LivenessProbeConfig, virtualMachine: VZVirtualMachine) {
+        livenessProbeTask?.cancel()
         livenessProbeTask = Task { @MainActor in
             SSHLogger.shared.log(string: "[1;34mLiveness probe starting in \(livenessProbe.delay) seconds[0m\n")
 
@@ -501,6 +555,7 @@ enum VMManagerError: Error {
     case masterBundleNotFound(path: String)
     case failedToCreateDiskFile
     case sshConnectTimeout
+    case runRecycled
 }
 
 extension VMManagerError: LocalizedError {
@@ -512,6 +567,8 @@ extension VMManagerError: LocalizedError {
             return "Failed to create Disk File"
         case .sshConnectTimeout:
             return "SSH Connect timeout"
+        case .runRecycled:
+            return "The run was recycled while it was starting"
         }
     }
 }
