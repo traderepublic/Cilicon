@@ -13,13 +13,21 @@ enum ANSIParser {
         .font: defaultFont as Any
     ]
 
+    /// An SGR escape sequence such as `ESC[1;35m`. The `ESC` is optional because some of Cilicon's own log lines write the code
+    /// without it; plain text such as `[5m` is stripped as a result.
+    private nonisolated(unsafe) static let escapeCodeRegex = try? Regex(#"\x1B?\[[0-9;]+m"#)
+
     static func parse(_ log: String) -> AttributedString {
-        guard let regex = try? Regex(#"\[[0-9;]+m"#) else { return .init(log) }
+        guard let regex = escapeCodeRegex else { return .init(log) }
         var result = AttributedString()
         let ranges = log.ranges(of: regex)
         /// Create copy of ranges offset by 1, playing a role of next
         var nextRanges = ranges.dropFirst()
         nextRanges.append(log.endIndex ..< log.endIndex)
+
+        if let firstRange = ranges.first, firstRange.lowerBound > log.startIndex {
+            result.append(AttributedString(String(log[..<firstRange.lowerBound]), attributes: .init(Self.defaultAttributes)))
+        }
 
         for (range, next) in zip(ranges, nextRanges) {
             result.append(
@@ -46,7 +54,8 @@ enum ANSIParser {
         let codes = ansiCode
             .split(separator: ";")
             .map { $0.trimmingCharacters(in: .decimalDigits.inverted) }
-            .map { Int($0) ?? 0 }
+            // Codes come from guest output; clamping keeps a huge value from overflowing the color arithmetic.
+            .map { min(Int($0) ?? 0, 255) }
 
         /// In case of `38` and `48` -> `break codesLoop` as final part of attribute format
         codesLoop: for (index, code) in codes.enumerated() {
@@ -67,12 +76,12 @@ enum ANSIParser {
                 let destinationKey: NSAttributedString.Key = codes[index] == 38 ? .foregroundColor : .backgroundColor
 
                 /// format: `...38;5;x` or `...48;5;x`
-                if codes.count >= 3, codes[index + 1] == 5 {
+                if index + 2 < codes.count, codes[index + 1] == 5 {
                     attributes[destinationKey] = colorFromAnsiCode(codes[index + 2])
                     break codesLoop
                 }
                 /// format: `...38;2;r;g;b` or `...48;2;r;g;b`
-                if codes.count >= 5, codes[index + 1] == 2 {
+                if index + 4 < codes.count, codes[index + 1] == 2 {
                     attributes[destinationKey] = Color(
                         red: CGFloat(codes[index + 2]) / 255,
                         green: CGFloat(codes[index + 3]) / 255,

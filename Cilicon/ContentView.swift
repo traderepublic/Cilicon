@@ -3,6 +3,8 @@ import SwiftUI
 import Virtualization
 
 struct ContentView: View {
+    private static let logBottomID = "log-bottom"
+
     @ObservedObject
     var vmManager: VMManager
     let title: String
@@ -34,16 +36,20 @@ struct ContentView: View {
                 }
                 ScrollViewReader { scrollViewProxy in
                     ScrollView(.vertical) {
-                        LazyVStack {
-                            ForEach([logger], id: \.combinedLog) {
-                                Text($0.attributedLog)
-                                    .frame(width: 800, alignment: .leading)
-                            }
+                        VStack(spacing: 0) {
+                            Text(logger.attributedLog)
+                                .frame(width: 800, alignment: .leading)
+                                .textSelection(.enabled)
+                            Color.clear
+                                .frame(height: 1)
+                                .id(Self.logBottomID)
                         }
-                        .textSelection(.enabled)
-                        .onReceive(logger.log.publisher) { _ in
-                            scrollViewProxy.scrollTo(logger.combinedLog, anchor: .bottom)
-                        }
+                    }
+                    .onAppear {
+                        scrollViewProxy.scrollTo(Self.logBottomID, anchor: .bottom)
+                    }
+                    .onChange(of: logger.lastPublishedLineID) { _ in
+                        scrollViewProxy.scrollTo(Self.logBottomID, anchor: .bottom)
                     }
                 }
             case let .failed(errorDescription):
